@@ -201,9 +201,17 @@ class Converter {
         }
 
         let exportsGainMap = !SDR && !PQ && !HLG && (outputType == 0 || outputType == 1)
-        let (hdrForExport, tonemapped_sdrimage) = exportsGainMap
-            ? gainMapImages(from: hdr_image, sourceURL: url_hdr, outputColorSpace: sdr_color_space)
-            : (hdr_image, makeSDRBase(from: hdr_image))
+        let hdrForExport: CIImage
+        let tonemapped_sdrimage: CIImage
+        if exportsGainMap {
+            guard let pair = gainMapImages(from: hdr_image, outputColorSpace: sdr_color_space) else {
+                print("Unable to prepare the HDR gain map and SDR base.")
+                return -1
+            }
+            (hdrForExport, tonemapped_sdrimage) = pair
+        } else {
+            (hdrForExport, tonemapped_sdrimage) = (hdr_image, makeSDRBase(from: hdr_image))
+        }
 
         while sdr_export {
             let sdr_export_options = NSDictionary(dictionary: [
@@ -422,103 +430,142 @@ class Converter {
         return 0
     }
     
-    private func gainMapImages(from image: CIImage, sourceURL: URL, outputColorSpace: CFString) -> (hdr: CIImage, sdr: CIImage) {
-        let peak = peakHeadroom(of: image)
-        let headroomSteps: Float = highlightAdjustment > 0 ? 0.12 : 0.08
-        let headroomScale = exp2(headroomSteps * highlightAdjustment)
-        let minimumTargetHeadroom: Float = 4.25
-        let maximumTargetHeadroom: Float = 5.45
-        guard min(image.contentHeadroom, peak) > minimumTargetHeadroom else {
-            let hdr = imageWithMeasuredHeadroom(image, from: sourceURL, peak: peak)
-            let base = makeSDRBase(from: hdr)
-            guard highlightAdjustment != 0, hdr.contentHeadroom > 1 else { return (hdr, base) }
-            let target = max(1.01, hdr.contentHeadroom * headroomScale)
-            let adjustedHDR = hdr.applyingFilter("CIToneMapHeadroom", parameters: [
-                "inputSourceHeadroom": hdr.contentHeadroom, "inputTargetHeadroom": target,
-            ])
-            return (adjustedHDR, adjustSDRTones(base, source: image, fraction: 0))
-        }
-
-        // Keep room for the highlight shoulder even when the input is just above the target.
-        let nominalTarget = max(minimumTargetHeadroom, min(maximumTargetHeadroom, 0.96 * peak))
-        let target = max(minimumTargetHeadroom, min(nominalTarget * headroomScale, 0.96 * peak))
-        let nominalSourceHeadroom = max(image.contentHeadroom, target + 0.55)
-        // Adjust the shoulder as well as the peak so the bright region responds across the slider.
-        let sourceHeadroom = min(peak, highlightAdjustment > 0
-            ? max(target + 0.08, nominalSourceHeadroom - 0.64 * highlightAdjustment)
-            : nominalSourceHeadroom * exp2(-0.45 * highlightAdjustment))
-        let hdr = image.applyingFilter("CIToneMapHeadroom", parameters: [
-            "inputSourceHeadroom": sourceHeadroom, "inputTargetHeadroom": target,
-        ])
-
-        let fraction = (nominalTarget - minimumTargetHeadroom) / (maximumTargetHeadroom - minimumTargetHeadroom)
-        let sdr = retainHighlightColor(from: image, in: makeSDRBase(from: hdr),
-                                       outputColorSpace: outputColorSpace, strength: 0.5 * fraction)
-        return (hdr, adjustSDRTones(sdr, source: image, fraction: fraction))
-    }
-
-    private func adjustSDRTones(_ image: CIImage, source: CIImage, fraction: Float) -> CIImage {
-        // A brighter SDR midtone anchor offsets Preview's gain-map interpolation as HDR headroom rises.
-        let gamma = 1 - 0.14 * fraction - 0.045 * highlightAdjustment
-        let highlightTrimEV = 0.06 * fraction
-        return Converter.sdrToneKernel?.apply(
-            extent: image.extent, arguments: [image, source, gamma, highlightTrimEV, 0.60 * highlightAdjustment]
-        ) ?? image
-    }
-
-    private func retainHighlightColor(from source: CIImage, in sdr: CIImage,
-                                      outputColorSpace: CFString, strength: Float) -> CIImage {
-        let linearSpaceName: CFString
-        let lumaWeights: CIVector
+    // Core Image encodes the ratio of .hdrImage to the primary image as an ISO gain map.
+    // Always compute the primary image from the unmodified source, even for manual edits.
+    private func gainMapImages(from image: CIImage, outputColorSpace: CFString) -> (hdr: CIImage, sdr: CIImage)? {
+        let linearName: CFString
+        let weights: CIVector
         if CFEqual(outputColorSpace, CGColorSpace.displayP3) {
-            linearSpaceName = CGColorSpace.extendedLinearDisplayP3
-            lumaWeights = CIVector(x: 0.228975, y: 0.691739, z: 0.079287)
+            linearName = CGColorSpace.extendedLinearDisplayP3
+            weights = CIVector(x: 0.228975, y: 0.691739, z: 0.079286)
         } else if CFEqual(outputColorSpace, CGColorSpace.itur_2020_sRGBGamma) {
-            linearSpaceName = CGColorSpace.extendedLinearITUR_2020
-            lumaWeights = CIVector(x: 0.2627, y: 0.6780, z: 0.0593)
-        } else if CFEqual(outputColorSpace, CGColorSpace.itur_709) {
-            linearSpaceName = CGColorSpace.extendedLinearSRGB
-            lumaWeights = CIVector(x: 0.2126, y: 0.7152, z: 0.0722)
+            linearName = CGColorSpace.extendedLinearITUR_2020
+            weights = CIVector(x: 0.2627, y: 0.6780, z: 0.0593)
         } else {
-            return sdr
+            linearName = CGColorSpace.extendedLinearSRGB
+            weights = CIVector(x: 0.2126, y: 0.7152, z: 0.0722)
         }
-        guard strength > 0, let linearSpace = CGColorSpace(name: linearSpaceName),
-              let original = source.matchedFromWorkingSpace(to: linearSpace),
-              let base = sdr.matchedFromWorkingSpace(to: linearSpace),
-              let corrected = Converter.highlightColorKernel?.apply(
-                extent: sdr.extent, arguments: [original, base, lumaWeights, strength]
-              ), let result = corrected.matchedToWorkingSpace(from: linearSpace) else { return sdr }
-        return result
+
+        guard !image.extent.isEmpty, !image.extent.isInfinite,
+              let space = CGColorSpace(name: linearName),
+              let linear = image.matchedFromWorkingSpace(to: space) else { return nil }
+
+        let range = Self.highlightRange(linear, weights: weights, declared: image.contentHeadroom)
+        let mapped = makeSDRBase(from: image)
+        guard let target = mapped.matchedFromWorkingSpace(to: space) else { return nil }
+
+        guard let baseLinear = Self.gainMapBaseKernel?.apply(
+                extent: image.extent, arguments: [linear, target, weights, range.shoulder, range.mix]
+              ), let base = baseLinear.matchedToWorkingSpace(from: space),
+              let adjusted = Self.gainMapTargetKernel?.apply(
+                extent: image.extent, arguments: [linear, baseLinear, weights, highlightAdjustment * 0.5]
+              )?.matchedToWorkingSpace(from: space) else { return nil }
+        guard range.headroom > 1 else { return (adjusted, base) }
+
+        // Color kernels drop contentHeadroom. Tag the HDR target separately
+        // from the SDR curve so that limited displays can interpolate the gain.
+        guard let rendered = Self.sharedContext.createCGImage(
+            adjusted, from: image.extent, format: .RGBAh, colorSpace: space, deferred: true
+        ) else { return nil }
+        let tagged = CIImage(cgImage: rendered, options: [.contentHeadroom: range.headroom])
+        return (tagged, base)
     }
 
-    private static let highlightColorKernel = CIColorKernel(source: """
-        kernel vec4 retainColor(__sample source, __sample base, vec3 weights, float strength) {
-            if (source.a <= 0.0) return base;
-            float sourceLuma = dot(source.rgb, weights);
-            float baseLuma = dot(base.rgb, weights);
-            if (sourceLuma <= source.a || baseLuma <= 0.0) return base;
-            float brightest = max(source.r, max(source.g, source.b));
-            float scale = min(baseLuma / sourceLuma, source.a / brightest);
-            float amount = strength * smoothstep(1.0, 2.0, sourceLuma / source.a);
-            return vec4(mix(base.rgb, source.rgb * scale, amount), base.a);
+    // Meter a bounded preview in linear output RGB. Ignore isolated specular
+    // pixels and use the area near the SDR shoulder to transition continuously
+    // between the native mapping and the wider highlight range.
+    private static func highlightRange(_ linear: CIImage, weights: CIVector, declared: Float)
+        -> (headroom: Float, shoulder: Float, mix: Float) {
+        let scale = min(1, 512 / max(linear.extent.width, linear.extent.height))
+        let preview = linear.transformed(by: CGAffineTransform(scaleX: scale, y: scale),
+                                         highQualityDownsample: true)
+        let bounds = preview.extent.integral
+        let width = Int(bounds.width)
+        var samples = [SIMD4<Float>](repeating: .zero, count: width * Int(bounds.height))
+        samples.withUnsafeMutableBytes { bytes in
+            sharedContext.render(preview, toBitmap: bytes.baseAddress!, rowBytes: width * MemoryLayout<SIMD4<Float>>.stride,
+                                 bounds: bounds, format: .RGBAf, colorSpace: nil)
+        }
+        let r = Float(weights.x), g = Float(weights.y), b = Float(weights.z)
+        var peaks: [Float] = []
+        peaks.reserveCapacity(samples.count)
+        var bright: Float = 0
+        for p in samples where p.w > 0.5 {
+            let peak = max(p.x, p.y, p.z) / p.w
+            let y = (p.x * r + p.y * g + p.z * b) / p.w
+            guard peak.isFinite, y.isFinite else { continue }
+            peaks.append(peak)
+            // Fractional coverage avoids a jump as a gradient crosses white.
+            bright += min(1, max(0, (y - 3.5) / 0.75))
+        }
+        guard !peaks.isEmpty else { return (declared, declared, 0) }
+        peaks.sort()
+        // Use the 99.9th percentile instead of a single pixel to set the
+        // adapted range. Below 0.3% coverage keep the previous rendering,
+        // reaching full adaptation at 3% weighted coverage.
+        let peak = peaks[(peaks.count - 1) * 999 / 1000]
+        let fraction = bright / Float(peaks.count)
+        let t = min(1, max(0, (fraction - 0.003) / 0.027))
+        let mix = t * t * (3 - 2 * t)
+        let headroom = declared + mix * max(0, peak - declared)
+        return (headroom, max(peak, 4), mix)
+    }
+
+    // Retain the 2.5 base until a channel reaches SDR white. Then allow a
+    // limited lift in the remaining channels towards the system SDR luminance.
+    private static let gainMapBaseKernel = CIColorKernel(source: """
+        kernel vec4 gainMapBase(__sample source, __sample mapped, vec3 weights, float shoulder, float amount) {
+            if (source.a <= 0.0) return source;
+            vec3 rgb = max(source.rgb, vec3(0.0));
+            float peak = max(rgb.r, max(rgb.g, rgb.b));
+            float y = dot(rgb, weights);
+            if (y <= 0.00001) return mapped;
+            float target = max(dot(mapped.rgb, weights), 0.0);
+            float scale = min(target / y, source.a / peak);
+            vec3 base = rgb * scale;
+            float level = dot(base, weights) / source.a;
+            if (level > 0.65 && y > source.a && target * peak > source.a * y) {
+                // Avoid washing out saturated colors. Lift at most 75% of the gap
+                // and never add more than 2% of SDR white in linear luminance.
+                vec3 room = max(min(rgb * (target / y), vec3(source.a)) - base, vec3(0.0));
+                float lift = dot(room, weights) / source.a;
+                float blend = smoothstep(0.65, 0.80, level) * min(0.75, 0.020 / max(lift, 0.0001));
+                base += blend * room;
+            }
+            if (amount > 0.0 && peak > source.a) {
+                // Reserve the upper SDR codes for equal steps in stops above
+                // 2x white. Join the native curve with a smooth minimum, then
+                // gently roll off the rare pixels beyond the measured range.
+                float p = peak / source.a;
+                float high = max(0.0, log2(p * 0.5));
+                float limit = 0.80 + 0.175 * high / log2(shoulder * 0.5);
+                float excess = max(limit - 0.975, 0.0);
+                limit = min(limit, 0.975) + excess / (1.0 + 40.0 * excess);
+                float nativePeak = peak * scale / source.a;
+                float d = max(0.04 - abs(nativePeak - limit), 0.0);
+                float soft = min(nativePeak, limit) - d * d / 0.16;
+                float weight = amount * smoothstep(0.5, 0.78, level);
+                base = mix(base, rgb * (soft / p), weight);
+            }
+            return vec4(base, source.a);
         }
         """)
 
-    // Use one multiplier for all channels so the gain map can reconstruct saturated colors.
-    private static let sdrToneKernel = CIColorKernel(source: """
-        kernel vec4 adjustSDRTones(__sample pixel, __sample source, float gamma, float highlightTrimEV, float adjustmentEV) {
-            if (pixel.a <= 0.0) return pixel;
-            float brightest = max(pixel.r, max(pixel.g, pixel.b)) / pixel.a;
-            if (brightest <= 0.0) return pixel;
-            float lift = pow(min(brightest, 1.0), gamma - 1.0);
-            float liftedBrightness = brightest * lift;
-            float highlightWeight = smoothstep(0.65, 1.0, liftedBrightness);
-            float trim = exp2(-highlightTrimEV * highlightWeight);
-            float sourceLuma = dot(source.rgb, vec3(0.2126, 0.7152, 0.0722)) / max(source.a, 0.0001);
-            float manualWeight = smoothstep(1.0, 3.5, sourceLuma);
-            float manual = exp2(adjustmentEV * manualWeight);
-            if (manual > 1.0) manual = min(manual, max(1.0, 1.0 / (liftedBrightness * trim)));
-            return vec4(pixel.rgb * (lift * trim * manual), pixel.a);
+    // Core Image on macOS 15 derives scalar gain from the ratio of channel peaks.
+    // Compensate for the lifted SDR channels so (peakHDR / peakSDR) * correction
+    // equals Y_HDR / Y_SDR. This preserves luminance, with a small chroma tradeoff.
+    private static let gainMapTargetKernel = CIColorKernel(source: """
+        kernel vec4 gainMapTarget(__sample source, __sample base, vec3 weights, float ev) {
+            if (source.a <= 0.0) return source;
+            float y = dot(source.rgb, weights) / source.a;
+            float weight = smoothstep(0.0, log2(3.0), log2(max(y, 1.0)));
+            float correction = 1.0;
+            if (y > 1.0 && dot(base.rgb, weights) > 0.65 * source.a) {
+                float peak = max(source.r, max(source.g, source.b));
+                float basePeak = max(base.r, max(base.g, base.b));
+                correction = min(1.0, (y * source.a / peak) * (basePeak / dot(base.rgb, weights)));
+            }
+            return vec4(source.rgb * (correction * exp2(ev * weight)), source.a);
         }
         """)
 

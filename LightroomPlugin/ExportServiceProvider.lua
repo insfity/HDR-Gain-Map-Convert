@@ -77,7 +77,8 @@ function provider.sectionsForTopOfDialog(f, properties)
                 f:push_button { title = '选取…', action = chooseFolder },
             },
             slider('图像质量', 'imageQuality', 1, 100),
-            slider('高光微调', 'highlightAdjustment', -100, 100),
+            slider('HDR 高光微调', 'highlightAdjustment', -100, 100),
+            f:static_text { title = '高光设为 0 时保留原始 HDR。微调只影响 HDR，SDR 底图保持不变。' },
             f:static_text { title = '10 位 HEIC · HDR · Display P3。请先在「修改照片」模块开启 HDR。' },
         },
     }

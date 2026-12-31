@@ -14,7 +14,7 @@
 "bit_depth" = "Bit Depth";
 "output_options" = "Output Options";
 "image_quality" = "Image Quality";
-"highlight_adjustment" = "Highlight Adjustment";
+"highlight_adjustment" = "HDR Highlight Adjustment";
 "reset_highlights" = "Reset";
 "concurrency" = "Concurrency";
 
@@ -62,7 +62,7 @@
 "notification_send_error" = "Error sending notification: %@";
 
 // App Version
-"core_version" = "PQ_HDR_to_Gain_Map_HDR Core: v2.3.1";
+"core_version" = "PQ_HDR_to_Gain_Map_HDR Core: v2.6.0";
 
 // Console Messages
 "converted" = "Converted";

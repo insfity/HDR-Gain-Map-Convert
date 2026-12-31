@@ -14,7 +14,7 @@
 "bit_depth" = "位深度";
 "output_options" = "输出选项";
 "image_quality" = "图像质量";
-"highlight_adjustment" = "高光微调";
+"highlight_adjustment" = "HDR 高光微调";
 "reset_highlights" = "重置";
 "concurrency" = "并发处理";
 
@@ -62,7 +62,7 @@
 "notification_send_error" = "发送通知时出错: %@";
 
 // App Version
-"core_version" = "PQ_HDR_to_Gain_Map_HDR 核心: v2.3.1";
+"core_version" = "PQ_HDR_to_Gain_Map_HDR 核心: v2.6.0";
 
 // Console Messages
 "converted" = "已转换";
